@@ -162,9 +162,6 @@ class CherryPicker:
     def get_cherry_pick_branch(self, maint_branch):
         return f"backport-{self.commit_sha1[:7]}-{maint_branch}"
 
-    def get_pr_url(self, base_branch, head_branch):
-        return f"https://github.com/{self.config['team']}/{self.config['repo']}/compare/{base_branch}...{self.username}:{head_branch}?expand=1"
-
     def fetch_upstream(self):
         """ git fetch <upstream> """
         set_state(WORKFLOW_STATES.FETCHING_UPSTREAM)
@@ -254,28 +251,6 @@ To continue and resolve the conflict:
 To abort the cherry-pick and cleanup:
     $ cherry_picker --abort
 """
-
-    def amend_commit_message(self, cherry_pick_branch):
-        """ prefix the commit message with (X.Y) """
-
-        commit_prefix = ""
-        if self.prefix_commit:
-            commit_prefix = f"[{get_base_branch(cherry_pick_branch)}] "
-        updated_commit_message = f"""{commit_prefix}{self.get_commit_message(self.commit_sha1)}
-(cherry picked from commit {self.commit_sha1})
-
-
-Co-authored-by: {get_author_info_from_short_sha(self.commit_sha1)}"""
-        if self.dry_run:
-            click.echo(f"  dry-run: git commit --amend -m '{updated_commit_message}'")
-        else:
-            cmd = ["git", "commit", "--amend", "-m", updated_commit_message]
-            try:
-                subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-            except subprocess.CalledProcessError as cpe:
-                click.echo("Failed to amend the commit message \u2639")
-                click.echo(cpe.output)
-        return updated_commit_message
 
     def push_to_remote(self, base_branch, head_branch, commit_message=""):
         """ git push <origin> <branchname> """
@@ -402,28 +377,6 @@ To abort the cherry-pick and cleanup:
                     self.set_paused_state()
                     return  # to preserve the correct state
             set_state(WORKFLOW_STATES.BACKPORT_LOOP_END)
-        reset_state()
-
-    def abort_cherry_pick(self):
-        """
-        run `git cherry-pick --abort` and then clean up the branch
-        """
-        if self.initial_state != WORKFLOW_STATES.BACKPORT_PAUSED:
-            raise ValueError("One can only abort a paused process.")
-
-        cmd = ["git", "cherry-pick", "--abort"]
-        try:
-            set_state(WORKFLOW_STATES.ABORTING)
-            self.run_cmd(cmd)
-            set_state(WORKFLOW_STATES.ABORTED)
-        except subprocess.CalledProcessError as cpe:
-            click.echo(cpe.output)
-            set_state(WORKFLOW_STATES.ABORTING_FAILED)
-        # only delete backport branch created by cherry_picker.py
-        if get_current_branch().startswith("backport-"):
-            self.cleanup_branch(get_current_branch())
-
-        reset_stored_config_ref()
         reset_state()
 
     def continue_cherry_pick(self):
