@@ -87,45 +87,9 @@ class CherryPicker:
     ALLOWED_STATES = WORKFLOW_STATES.BACKPORT_PAUSED, WORKFLOW_STATES.UNSET
     """The list of states expected at the start of the app."""
 
-    def __init__(
-        self,
-        pr_remote,
-        commit_sha1,
-        branches,
-        *,
-        dry_run=False,
-        push=True,
-        prefix_commit=True,
-        config=DEFAULT_CONFIG,
-        chosen_config_path=None,
-    ):
-
-        self.chosen_config_path = chosen_config_path
-        """The config reference used in the current runtime.
-
-        It starts with a Git revision specifier, followed by a colon
-        and a path relative to the repo root.
-        """
-
-        self.config = config
-        self.check_repo()  # may raise InvalidRepoException
-
-        self.initial_state = self.get_state_and_verify()
-        """The runtime state loaded from the config.
-
-        Used to verify that we resume the process from the valid
-        previous state.
-        """
-
-        if dry_run:
-            click.echo("Dry run requested, listing expected command sequence")
-
-        self.pr_remote = pr_remote
-        self.commit_sha1 = commit_sha1
-        self.branches = branches
-        self.dry_run = dry_run
-        self.push = push
-        self.prefix_commit = prefix_commit
+    def __init__(self, pr_remote, commit_sha1, branches):
+        """TODO: Implement this function"""
+        pass
 
     def set_paused_state(self):
         """Save paused progress state into Git config."""
