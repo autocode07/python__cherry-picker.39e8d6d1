@@ -659,13 +659,37 @@ def validate_sha(sha):
 
     raises ValueError if the sha does not reference a commit within the repo
     """
-    cmd = ["git", "log", "-r", sha]
+    import subprocess
+    import re
+    
+    # Check if sha is a valid hexadecimal string
+    if not isinstance(sha, str) or not re.match(r'^[a-fA-F0-9]+$', sha):
+        raise ValueError(f"Invalid SHA format: {sha}")
+    
+    # Check if sha length is reasonable (Git SHAs are typically 40 chars, but partial SHAs are allowed)
+    if len(sha) < 4:
+        raise ValueError(f"SHA too short: {sha}")
+    
     try:
-        subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-    except subprocess.SubprocessError:
-        raise ValueError(
-            f"The sha listed in the branch name, {sha}, is not present in the repository"
+        # Use git cat-file to check if the sha exists and is a commit
+        result = subprocess.run(
+            ['git', 'cat-file', '-t', sha],
+            capture_output=True,
+            text=True,
+            check=False
         )
+        
+        if result.returncode != 0:
+            raise ValueError(f"SHA does not exist in repository: {sha}")
+        
+        # Check if the object is a commit
+        if result.stdout.strip() != 'commit':
+            raise ValueError(f"SHA does not reference a commit: {sha}")
+            
+    except FileNotFoundError:
+        raise ValueError("Git command not found - not in a git repository or git not installed")
+    except Exception as e:
+        raise ValueError(f"Error validating SHA {sha}: {str(e)}")
 
 
 def version_from_branch(branch):
