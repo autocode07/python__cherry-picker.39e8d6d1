@@ -87,6 +87,203 @@ class CherryPicker:
     ALLOWED_STATES = WORKFLOW_STATES.BACKPORT_PAUSED, WORKFLOW_STATES.UNSET
     """The list of states expected at the start of the app."""
 
+    def push_to_remote(self, base_branch, head_branch, commit_message=""):
+        """ git push <origin> <branchname> """
+        set_state(WORKFLOW_STATES.PUSHING_TO_REMOTE)
+
+        cmd = ["git", "push", self.pr_remote, f"{head_branch}:{head_branch}"]
+        try:
+            self.run_cmd(cmd)
+            set_state(WORKFLOW_STATES.PUSHED_TO_REMOTE)
+        except subprocess.CalledProcessError:
+            click.echo(f"Failed to push to {self.pr_remote} \u2639")
+            set_state(WORKFLOW_STATES.PUSHING_TO_REMOTE_FAILED)
+        else:
+            gh_auth = os.getenv("GH_AUTH")
+            if gh_auth:
+                set_state(WORKFLOW_STATES.PR_CREATING)
+                self.create_gh_pr(
+                    base_branch,
+                    head_branch,
+                    commit_message=commit_message,
+                    gh_auth=gh_auth,
+                )
+            else:
+                set_state(WORKFLOW_STATES.PR_OPENING)
+                self.open_pr(self.get_pr_url(base_branch, head_branch))
+
+    def run_cmd(self, cmd):
+        assert not isinstance(cmd, str)
+        if self.dry_run:
+            click.echo(f"  dry-run: {' '.join(cmd)}")
+            return
+        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        click.echo(output.decode("utf-8"))
+
+    def amend_commit_message(self, cherry_pick_branch):
+        """ prefix the commit message with (X.Y) """
+
+        commit_prefix = ""
+        if self.prefix_commit:
+            commit_prefix = f"[{get_base_branch(cherry_pick_branch)}] "
+        updated_commit_message = f"""{commit_prefix}{self.get_commit_message(self.commit_sha1)}
+(cherry picked from commit {self.commit_sha1})
+
+
+Co-authored-by: {get_author_info_from_short_sha(self.commit_sha1)}"""
+        if self.dry_run:
+            click.echo(f"  dry-run: git commit --amend -m '{updated_commit_message}'")
+        else:
+            cmd = ["git", "commit", "--amend", "-m", updated_commit_message]
+            try:
+                subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as cpe:
+                click.echo("Failed to amend the commit message \u2639")
+                click.echo(cpe.output)
+        return updated_commit_message
+
+    def get_commit_message(self, commit_sha):
+        """
+        Return the commit message for the current commit hash,
+        replace #<PRID> with GH-<PRID>
+        """
+        cmd = ["git", "show", "-s", "--format=%B", commit_sha]
+        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        message = output.strip().decode("utf-8")
+        if self.config["fix_commit_msg"]:
+            return message.replace("#", "GH-")
+        else:
+            return message
+
+    def delete_branch(self, branch):
+        cmd = ["git", "branch", "-D", branch]
+        self.run_cmd(cmd)
+
+    def continue_cherry_pick(self):
+        """
+        git push origin <current_branch>
+        open the PR
+        clean up branch
+        """
+        if self.initial_state != WORKFLOW_STATES.BACKPORT_PAUSED:
+            raise ValueError("One can only continue a paused process.")
+
+        cherry_pick_branch = get_current_branch()
+        if cherry_pick_branch.startswith("backport-"):
+            set_state(WORKFLOW_STATES.CONTINUATION_STARTED)
+            # amend the commit message, prefix with [X.Y]
+            base = get_base_branch(cherry_pick_branch)
+            short_sha = cherry_pick_branch[
+                cherry_pick_branch.index("-") + 1 : cherry_pick_branch.index(base) - 1
+            ]
+            full_sha = get_full_sha_from_short(short_sha)
+            commit_message = self.get_commit_message(short_sha)
+            co_author_info = (
+                f"Co-authored-by: {get_author_info_from_short_sha(short_sha)}"
+            )
+            updated_commit_message = f"""[{base}] {commit_message}.
+(cherry picked from commit {full_sha})
+
+
+{co_author_info}"""
+            if self.dry_run:
+                click.echo(
+                    f"  dry-run: git commit -a -m '{updated_commit_message}' --allow-empty"
+                )
+            else:
+                cmd = [
+                    "git",
+                    "commit",
+                    "-a",
+                    "-m",
+                    updated_commit_message,
+                    "--allow-empty",
+                ]
+                subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+
+            self.push_to_remote(base, cherry_pick_branch)
+
+            self.cleanup_branch(cherry_pick_branch)
+
+            click.echo("\nBackport PR:\n")
+            click.echo(updated_commit_message)
+            set_state(WORKFLOW_STATES.BACKPORTING_CONTINUATION_SUCCEED)
+
+        else:
+            click.echo(
+                f"Current branch ({cherry_pick_branch}) is not a backport branch.  Will not continue. \U0001F61B"
+            )
+            set_state(WORKFLOW_STATES.CONTINUATION_FAILED)
+
+        reset_stored_config_ref()
+        reset_state()
+
+    @property
+    def sorted_branches(self):
+        """Return the branches to cherry-pick to, sorted by version."""
+        return sorted(self.branches, reverse=True, key=version_from_branch)
+
+    def create_gh_pr(self, base_branch, head_branch, *, commit_message, gh_auth):
+        """
+        Create PR in GitHub
+        """
+        request_headers = sansio.create_headers(self.username, oauth_token=gh_auth)
+        title, body = normalize_commit_message(commit_message)
+        if not self.prefix_commit:
+            title = f"[{base_branch}] {title}"
+        data = {
+            "title": title,
+            "body": body,
+            "head": f"{self.username}:{head_branch}",
+            "base": base_branch,
+            "maintainer_can_modify": True,
+        }
+        url = CREATE_PR_URL_TEMPLATE.format(config=self.config)
+        response = requests.post(url, headers=request_headers, json=data)
+        if response.status_code == requests.codes.created:
+            click.echo(f"Backport PR created at {response.json()['html_url']}")
+        else:
+            click.echo(response.status_code)
+            click.echo(response.text)
+
+    def cherry_pick(self):
+        """ git cherry-pick -x <commit_sha1> """
+        cmd = ["git", "cherry-pick", "-x", self.commit_sha1]
+        try:
+            self.run_cmd(cmd)
+        except subprocess.CalledProcessError as err:
+            click.echo(f"Error cherry-pick {self.commit_sha1}.")
+            click.echo(err.output)
+            raise CherryPickException(f"Error cherry-pick {self.commit_sha1}.")
+
+    def set_paused_state(self):
+        """Save paused progress state into Git config."""
+        if self.chosen_config_path is not None:
+            save_cfg_vals_to_git_cfg(config_path=self.chosen_config_path)
+        set_state(WORKFLOW_STATES.BACKPORT_PAUSED)
+
+    def get_exit_message(self, branch):
+        return f"""
+Failed to cherry-pick {self.commit_sha1} into {branch} \u2639
+... Stopping here.
+
+To continue and resolve the conflict:
+    $ cherry_picker --status  # to find out which files need attention
+    # Fix the conflict
+    $ cherry_picker --status  # should now say 'all conflict fixed'
+    $ cherry_picker --continue
+
+To abort the cherry-pick and cleanup:
+    $ cherry_picker --abort
+"""
+
+    def fetch_upstream(self):
+        """ git fetch <upstream> """
+        set_state(WORKFLOW_STATES.FETCHING_UPSTREAM)
+        cmd = ["git", "fetch", self.upstream, "--no-tags"]
+        self.run_cmd(cmd)
+        set_state(WORKFLOW_STATES.FETCHED_UPSTREAM)
+
     def __init__(
         self,
         pr_remote,
@@ -127,58 +324,26 @@ class CherryPicker:
         self.push = push
         self.prefix_commit = prefix_commit
 
-    def set_paused_state(self):
-        """Save paused progress state into Git config."""
-        if self.chosen_config_path is not None:
-            save_cfg_vals_to_git_cfg(config_path=self.chosen_config_path)
-        set_state(WORKFLOW_STATES.BACKPORT_PAUSED)
-
-    @property
-    def upstream(self):
-        """Get the remote name to use for upstream branches
-        Uses "upstream" if it exists, "origin" otherwise
+    def check_repo(self):
         """
-        cmd = ["git", "remote", "get-url", "upstream"]
+        Check that the repository is for the project we're configured to operate on.
+
+        This function performs the check by making sure that the sha specified in the config
+        is present in the repository that we're operating on.
+        """
         try:
-            subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
-        except subprocess.CalledProcessError:
-            return "origin"
-        return "upstream"
+            validate_sha(self.config["check_sha"])
+        except ValueError:
+            raise InvalidRepoException()
 
-    @property
-    def sorted_branches(self):
-        """Return the branches to cherry-pick to, sorted by version."""
-        return sorted(self.branches, reverse=True, key=version_from_branch)
+    def checkout_default_branch(self):
+        """ git checkout default branch """
+        set_state(WORKFLOW_STATES.CHECKING_OUT_DEFAULT_BRANCH)
 
-    @property
-    def username(self):
-        cmd = ["git", "config", "--get", f"remote.{self.pr_remote}.url"]
-        raw_result = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-        result = raw_result.decode("utf-8")
-        # implicit ssh URIs use : to separate host from user, others just use /
-        username = result.replace(":", "/").split("/")[-2]
-        return username
-
-    def get_cherry_pick_branch(self, maint_branch):
-        return f"backport-{self.commit_sha1[:7]}-{maint_branch}"
-
-    def get_pr_url(self, base_branch, head_branch):
-        return f"https://github.com/{self.config['team']}/{self.config['repo']}/compare/{base_branch}...{self.username}:{head_branch}?expand=1"
-
-    def fetch_upstream(self):
-        """ git fetch <upstream> """
-        set_state(WORKFLOW_STATES.FETCHING_UPSTREAM)
-        cmd = ["git", "fetch", self.upstream, "--no-tags"]
+        cmd = "git", "checkout", self.config["default_branch"]
         self.run_cmd(cmd)
-        set_state(WORKFLOW_STATES.FETCHED_UPSTREAM)
 
-    def run_cmd(self, cmd):
-        assert not isinstance(cmd, str)
-        if self.dry_run:
-            click.echo(f"  dry-run: {' '.join(cmd)}")
-            return
-        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-        click.echo(output.decode("utf-8"))
+        set_state(WORKFLOW_STATES.CHECKED_OUT_DEFAULT_BRANCH)
 
     def checkout_branch(self, branch_name):
         """ git checkout -b <branch_name> """
@@ -200,145 +365,26 @@ class CherryPicker:
                 f"Error checking out the branch {self.get_cherry_pick_branch(branch_name)}."
             )
 
-    def get_commit_message(self, commit_sha):
+    @property
+    def username(self):
+        cmd = ["git", "config", "--get", f"remote.{self.pr_remote}.url"]
+        raw_result = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        result = raw_result.decode("utf-8")
+        # implicit ssh URIs use : to separate host from user, others just use /
+        username = result.replace(":", "/").split("/")[-2]
+        return username
+
+    @property
+    def upstream(self):
+        """Get the remote name to use for upstream branches
+        Uses "upstream" if it exists, "origin" otherwise
         """
-        Return the commit message for the current commit hash,
-        replace #<PRID> with GH-<PRID>
-        """
-        cmd = ["git", "show", "-s", "--format=%B", commit_sha]
-        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-        message = output.strip().decode("utf-8")
-        if self.config["fix_commit_msg"]:
-            return message.replace("#", "GH-")
-        else:
-            return message
-
-    def checkout_default_branch(self):
-        """ git checkout default branch """
-        set_state(WORKFLOW_STATES.CHECKING_OUT_DEFAULT_BRANCH)
-
-        cmd = "git", "checkout", self.config["default_branch"]
-        self.run_cmd(cmd)
-
-        set_state(WORKFLOW_STATES.CHECKED_OUT_DEFAULT_BRANCH)
-
-    def status(self):
-        """
-        git status
-        :return:
-        """
-        cmd = ["git", "status"]
-        self.run_cmd(cmd)
-
-    def cherry_pick(self):
-        """ git cherry-pick -x <commit_sha1> """
-        cmd = ["git", "cherry-pick", "-x", self.commit_sha1]
+        cmd = ["git", "remote", "get-url", "upstream"]
         try:
-            self.run_cmd(cmd)
-        except subprocess.CalledProcessError as err:
-            click.echo(f"Error cherry-pick {self.commit_sha1}.")
-            click.echo(err.output)
-            raise CherryPickException(f"Error cherry-pick {self.commit_sha1}.")
-
-    def get_exit_message(self, branch):
-        return f"""
-Failed to cherry-pick {self.commit_sha1} into {branch} \u2639
-... Stopping here.
-
-To continue and resolve the conflict:
-    $ cherry_picker --status  # to find out which files need attention
-    # Fix the conflict
-    $ cherry_picker --status  # should now say 'all conflict fixed'
-    $ cherry_picker --continue
-
-To abort the cherry-pick and cleanup:
-    $ cherry_picker --abort
-"""
-
-    def amend_commit_message(self, cherry_pick_branch):
-        """ prefix the commit message with (X.Y) """
-
-        commit_prefix = ""
-        if self.prefix_commit:
-            commit_prefix = f"[{get_base_branch(cherry_pick_branch)}] "
-        updated_commit_message = f"""{commit_prefix}{self.get_commit_message(self.commit_sha1)}
-(cherry picked from commit {self.commit_sha1})
-
-
-Co-authored-by: {get_author_info_from_short_sha(self.commit_sha1)}"""
-        if self.dry_run:
-            click.echo(f"  dry-run: git commit --amend -m '{updated_commit_message}'")
-        else:
-            cmd = ["git", "commit", "--amend", "-m", updated_commit_message]
-            try:
-                subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-            except subprocess.CalledProcessError as cpe:
-                click.echo("Failed to amend the commit message \u2639")
-                click.echo(cpe.output)
-        return updated_commit_message
-
-    def push_to_remote(self, base_branch, head_branch, commit_message=""):
-        """ git push <origin> <branchname> """
-        set_state(WORKFLOW_STATES.PUSHING_TO_REMOTE)
-
-        cmd = ["git", "push", self.pr_remote, f"{head_branch}:{head_branch}"]
-        try:
-            self.run_cmd(cmd)
-            set_state(WORKFLOW_STATES.PUSHED_TO_REMOTE)
+            subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
         except subprocess.CalledProcessError:
-            click.echo(f"Failed to push to {self.pr_remote} \u2639")
-            set_state(WORKFLOW_STATES.PUSHING_TO_REMOTE_FAILED)
-        else:
-            gh_auth = os.getenv("GH_AUTH")
-            if gh_auth:
-                set_state(WORKFLOW_STATES.PR_CREATING)
-                self.create_gh_pr(
-                    base_branch,
-                    head_branch,
-                    commit_message=commit_message,
-                    gh_auth=gh_auth,
-                )
-            else:
-                set_state(WORKFLOW_STATES.PR_OPENING)
-                self.open_pr(self.get_pr_url(base_branch, head_branch))
-
-    def create_gh_pr(self, base_branch, head_branch, *, commit_message, gh_auth):
-        """
-        Create PR in GitHub
-        """
-        request_headers = sansio.create_headers(self.username, oauth_token=gh_auth)
-        title, body = normalize_commit_message(commit_message)
-        if not self.prefix_commit:
-            title = f"[{base_branch}] {title}"
-        data = {
-            "title": title,
-            "body": body,
-            "head": f"{self.username}:{head_branch}",
-            "base": base_branch,
-            "maintainer_can_modify": True,
-        }
-        url = CREATE_PR_URL_TEMPLATE.format(config=self.config)
-        response = requests.post(url, headers=request_headers, json=data)
-        if response.status_code == requests.codes.created:
-            click.echo(f"Backport PR created at {response.json()['html_url']}")
-        else:
-            click.echo(response.status_code)
-            click.echo(response.text)
-
-    def open_pr(self, url):
-        """
-        open url in the web browser
-        """
-        if self.dry_run:
-            click.echo(f"  dry-run: Create new PR: {url}")
-        else:
-            click.echo("Backport PR URL:")
-            click.echo(url)
-            webbrowser.open_new_tab(url)
-
-    def delete_branch(self, branch):
-        cmd = ["git", "branch", "-D", branch]
-        self.run_cmd(cmd)
+            return "origin"
+        return "upstream"
 
     def cleanup_branch(self, branch):
         """Remove the temporary backport branch.
@@ -404,99 +450,6 @@ To abort the cherry-pick and cleanup:
             set_state(WORKFLOW_STATES.BACKPORT_LOOP_END)
         reset_state()
 
-    def abort_cherry_pick(self):
-        """
-        run `git cherry-pick --abort` and then clean up the branch
-        """
-        if self.initial_state != WORKFLOW_STATES.BACKPORT_PAUSED:
-            raise ValueError("One can only abort a paused process.")
-
-        cmd = ["git", "cherry-pick", "--abort"]
-        try:
-            set_state(WORKFLOW_STATES.ABORTING)
-            self.run_cmd(cmd)
-            set_state(WORKFLOW_STATES.ABORTED)
-        except subprocess.CalledProcessError as cpe:
-            click.echo(cpe.output)
-            set_state(WORKFLOW_STATES.ABORTING_FAILED)
-        # only delete backport branch created by cherry_picker.py
-        if get_current_branch().startswith("backport-"):
-            self.cleanup_branch(get_current_branch())
-
-        reset_stored_config_ref()
-        reset_state()
-
-    def continue_cherry_pick(self):
-        """
-        git push origin <current_branch>
-        open the PR
-        clean up branch
-        """
-        if self.initial_state != WORKFLOW_STATES.BACKPORT_PAUSED:
-            raise ValueError("One can only continue a paused process.")
-
-        cherry_pick_branch = get_current_branch()
-        if cherry_pick_branch.startswith("backport-"):
-            set_state(WORKFLOW_STATES.CONTINUATION_STARTED)
-            # amend the commit message, prefix with [X.Y]
-            base = get_base_branch(cherry_pick_branch)
-            short_sha = cherry_pick_branch[
-                cherry_pick_branch.index("-") + 1 : cherry_pick_branch.index(base) - 1
-            ]
-            full_sha = get_full_sha_from_short(short_sha)
-            commit_message = self.get_commit_message(short_sha)
-            co_author_info = (
-                f"Co-authored-by: {get_author_info_from_short_sha(short_sha)}"
-            )
-            updated_commit_message = f"""[{base}] {commit_message}.
-(cherry picked from commit {full_sha})
-
-
-{co_author_info}"""
-            if self.dry_run:
-                click.echo(
-                    f"  dry-run: git commit -a -m '{updated_commit_message}' --allow-empty"
-                )
-            else:
-                cmd = [
-                    "git",
-                    "commit",
-                    "-a",
-                    "-m",
-                    updated_commit_message,
-                    "--allow-empty",
-                ]
-                subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-
-            self.push_to_remote(base, cherry_pick_branch)
-
-            self.cleanup_branch(cherry_pick_branch)
-
-            click.echo("\nBackport PR:\n")
-            click.echo(updated_commit_message)
-            set_state(WORKFLOW_STATES.BACKPORTING_CONTINUATION_SUCCEED)
-
-        else:
-            click.echo(
-                f"Current branch ({cherry_pick_branch}) is not a backport branch.  Will not continue. \U0001F61B"
-            )
-            set_state(WORKFLOW_STATES.CONTINUATION_FAILED)
-
-        reset_stored_config_ref()
-        reset_state()
-
-    def check_repo(self):
-        """
-        Check that the repository is for the project we're configured to operate on.
-
-        This function performs the check by making sure that the sha specified in the config
-        is present in the repository that we're operating on.
-        """
-        try:
-            validate_sha(self.config["check_sha"])
-        except ValueError:
-            raise InvalidRepoException()
-
     def get_state_and_verify(self):
         """Return the run progress state stored in the Git config.
 
@@ -524,6 +477,53 @@ To abort the cherry-pick and cleanup:
                 "`git config --local --remove-section cherry-picker`"
             )
         return state
+
+    def get_pr_url(self, base_branch, head_branch):
+        return f"https://github.com/{self.config['team']}/{self.config['repo']}/compare/{base_branch}...{self.username}:{head_branch}?expand=1"
+
+    def get_cherry_pick_branch(self, maint_branch):
+        return f"backport-{self.commit_sha1[:7]}-{maint_branch}"
+
+    def open_pr(self, url):
+        """
+        open url in the web browser
+        """
+        if self.dry_run:
+            click.echo(f"  dry-run: Create new PR: {url}")
+        else:
+            click.echo("Backport PR URL:")
+            click.echo(url)
+            webbrowser.open_new_tab(url)
+
+    def status(self):
+        """
+        git status
+        :return:
+        """
+        cmd = ["git", "status"]
+        self.run_cmd(cmd)
+
+    def abort_cherry_pick(self):
+        """
+        run `git cherry-pick --abort` and then clean up the branch
+        """
+        if self.initial_state != WORKFLOW_STATES.BACKPORT_PAUSED:
+            raise ValueError("One can only abort a paused process.")
+
+        cmd = ["git", "cherry-pick", "--abort"]
+        try:
+            set_state(WORKFLOW_STATES.ABORTING)
+            self.run_cmd(cmd)
+            set_state(WORKFLOW_STATES.ABORTED)
+        except subprocess.CalledProcessError as cpe:
+            click.echo(cpe.output)
+            set_state(WORKFLOW_STATES.ABORTING_FAILED)
+        # only delete backport branch created by cherry_picker.py
+        if get_current_branch().startswith("backport-"):
+            self.cleanup_branch(get_current_branch())
+
+        reset_stored_config_ref()
+        reset_state()
 
 
 CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"])
