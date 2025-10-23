@@ -583,9 +583,8 @@ CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"])
 @click.argument("commit_sha1", nargs=1, default="")
 @click.argument("branches", nargs=-1)
 @click.pass_context
-def cherry_pick_cli(
-    ctx, dry_run, pr_remote, abort, status, push, config_path, commit_sha1, branches
-):
+def cherry_pick_cli(ctx, dry_run, pr_remote, abort, status, push,
+    config_path, commit_sha1, branches):
     """cherry-pick COMMIT_SHA1 into target BRANCHES."""
 
     click.echo("\U0001F40D \U0001F352 \u26CF")
