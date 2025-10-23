@@ -216,10 +216,8 @@ class CherryPicker:
     def checkout_default_branch(self):
         """ git checkout default branch """
         set_state(WORKFLOW_STATES.CHECKING_OUT_DEFAULT_BRANCH)
-
-        cmd = "git", "checkout", self.config["default_branch"]
+        cmd = ["git", "checkout", f"{self.upstream}/{self.config['default_branch']}"]
         self.run_cmd(cmd)
-
         set_state(WORKFLOW_STATES.CHECKED_OUT_DEFAULT_BRANCH)
 
     def status(self):
