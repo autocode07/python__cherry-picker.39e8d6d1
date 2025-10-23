@@ -739,7 +739,6 @@ def find_config(revision):
     cmd = "git", "cat-file", "-t", cfg_path
 
     try:
-        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
         path_type = output.strip().decode("utf-8")
         return cfg_path if path_type == "blob" else None
     except subprocess.CalledProcessError:
