@@ -759,19 +759,9 @@ def load_config(path=None):
     if path is None:
         path = find_config(revision=revision)
     else:
-        if ":" not in path:
-            path = f"{head_sha}:{path}"
-
-            revision, _col, _path = path.partition(":")
-            if not revision:
-                revision = head_sha
+        pass
 
     config = DEFAULT_CONFIG
-
-    if path is not None:
-        config_text = from_git_rev_read(path)
-        d = toml.loads(config_text)
-        config = config.new_child(d)
 
     return path, config
 
